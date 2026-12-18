@@ -12,6 +12,7 @@ from .hslq_metal import (
 from .llm_block import benchmark_nvme_swiglu_block
 from .nvme_transformer import benchmark_4layer_nvme_causal_transformer
 from .sft_trainer import run_clir_sft_self_training_cycle
+from .checkpoint_sharder import benchmark_real_fullwidth_checkpoint_block
 from .nvme_moe import ClobrNVMeExpertBank
 
 def sample_real_or_synthetic_weights(dim: int = 512, model_search_dir: str = "") -> Tuple[np.ndarray, str]:
@@ -158,6 +159,7 @@ class ClobrForgeState:
             "prefetch_hits": self.bank.stats["prefetch_hits"],
             "swiglu_3proj_nvme_block": benchmark_nvme_swiglu_block(self.work_dir, w0),
             "causal_4layer_28shard_nvme": benchmark_4layer_nvme_causal_transformer(self.work_dir, w0),
+            "real_fullwidth_checkpoint": benchmark_real_fullwidth_checkpoint_block(self.work_dir, self.model_hint_dir),
             "bootstrap_sec": round(time.perf_counter() - t0, 2),
         }
 
@@ -376,7 +378,7 @@ class ClobrForgeState:
         corpus_cnt = sum(1 for _ in self.corpus_path.open("r", encoding="utf-8")) if self.corpus_path.is_file() else 0
         return {
             "ok": True,
-            "engine": "Clobr v0.6 · Coset-Bitplane E8 NVMe, Metal Kernel, ClobrLang LLM Bridge & Spectral RSI",
+            "engine": "Clobr v0.7 · Coset-Bitplane E8 NVMe, Metal Kernel, ClobrLang LLM Bridge & Spectral RSI",
             "nvme_free_gib": round(du.free / (1024 ** 3), 1),
             "nvme_shard_dir": str(self.shard_dir),
             "benchmark": self.bench_summary,

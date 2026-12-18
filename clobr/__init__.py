@@ -1,2 +1,2 @@
-"""Clobr v0.6 — Sub-1.44b E8 NVMe Engine, Async Lookahead Layer Prefetcher & Closed-Loop ClobrSeal SFT Self-Trainer."""
-__version__ = "0.6.0"
+"""Clobr v0.7 — Full-Width Real Checkpoint NVMe Sharder, Randomized Spectral SVD, Metal E8 Kernel & ClobrSeal RSI."""
+__version__ = "0.7.0"
