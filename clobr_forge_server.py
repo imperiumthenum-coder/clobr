@@ -43,7 +43,7 @@ FORGE_HTML = r"""<!DOCTYPE html>
   <header>
     <div style="display:flex;align-items:center;gap:9px;font-weight:700">
       <span style="width:8px;height:8px;border-radius:99px;background:var(--grn);box-shadow:0 0 9px var(--grn)"></span>
-      <span>CLOBR FORGE v0.2</span>
+      <span>CLOBR FORGE v0.3</span>
       <span style="color:var(--mut);font-weight:500;font-size:11.5px">Open-Source E8 Seed-Lattice NVMe + Metal Kernel + ClobrSeal RSI</span>
     </div>
     <div style="display:flex;gap:8px">
@@ -73,7 +73,7 @@ FORGE_HTML = r"""<!DOCTYPE html>
       </div>
       <div style="overflow-x:auto">
         <table>
-          <thead><tr><th>Gen</th><th>Gate</th><th>LR</th><th>Gain</th><th>Train MSE</th><th>Holdout MSE</th><th>SQNR</th><th>Bits/W</th><th>Time</th><th>BLAKE2b Seal</th></tr></thead>
+          <thead><tr><th>Gen</th><th>Gate</th><th>Rank</th><th>Gain</th><th>Train MSE</th><th>Holdout MSE</th><th>SQNR</th><th>Bits/W</th><th>Time</th><th>BLAKE2b Seal</th></tr></thead>
           <tbody id="rsi-tb"></tbody>
         </table>
       </div>
@@ -84,8 +84,8 @@ FORGE_HTML = r"""<!DOCTYPE html>
     async function refresh(){
       var r = await fetch("/api/status", {cache:"no-store"});
       var d = await r.json(), b = d.benchmark || {}, st = d.bank_stats || {};
-      document.getElementById("k-bits").textContent = b.effective_bits_per_weight + " bits/w";
-      document.getElementById("k-comp").textContent = b.compression_vs_fp16 + "x smaller than FP16";
+      document.getElementById("k-bits").textContent = (b.ultradense_bits_per_weight || b.effective_bits_per_weight) + " bits/w";
+      document.getElementById("k-comp").textContent = (b.ultradense_compression_vs_fp16 || b.compression_vs_fp16) + "x vs FP16 (Active RSI: " + d.current_bits_per_w + " b/w)";
       document.getElementById("k-sqnr").textContent = ((d.rsi_history && d.rsi_history[0]) ? d.rsi_history[0].sqnr_db : b.initial_sqnr_db) + " dB";
       document.getElementById("k-src").textContent = b.weight_source || "";
       document.getElementById("k-err").textContent = "\u0394 " + b.metal_vs_fp32_max_err;
@@ -97,7 +97,7 @@ FORGE_HTML = r"""<!DOCTYPE html>
         var badge = x.accepted
           ? '<span style="color:#34d399;font-weight:700">PROMOTED &amp; FOLDED</span>'
           : '<span style="color:#828d9f">HOLDOUT REJECTED</span>';
-        return '<tr><td>#'+x.gen+'</td><td>'+badge+'</td><td>'+x.lr+'</td><td>'+x.lattice_gain+'</td><td>'+Number(x.train_mse).toExponential(3)+'</td><td>'+Number(x.holdout_mse).toExponential(3)+'</td><td><b>'+x.sqnr_db+' dB</b></td><td>'+x.bits_per_w+'</td><td>'+x.step_ms+' ms</td><td><code>'+esc((x.merkle_seal||"").slice(0,14))+'</code></td></tr>';
+        return '<tr><td>#'+x.gen+'</td><td>'+badge+'</td><td>r='+x.rank+'</td><td>'+x.lattice_gain+'</td><td>'+Number(x.train_mse).toExponential(3)+'</td><td>'+Number(x.holdout_mse).toExponential(3)+'</td><td><b>'+x.sqnr_db+' dB</b></td><td>'+x.bits_per_w+'</td><td>'+x.step_ms+' ms</td><td><code>'+esc((x.merkle_seal||"").slice(0,14))+'</code></td></tr>';
       }).join("");
     }
     async function stepRsi(){
@@ -126,7 +126,7 @@ def build_app(work_dir: Path, model_hint_dir: str = "", auto_rsi_sec: int = 45) 
 
     # Run initial 4 RSI generations on boot
     with lock:
-        for _ in range(4):
+        for _ in range(6):
             state.run_rsi_generation()
 
     if auto_rsi_sec > 0:
@@ -153,6 +153,11 @@ def build_app(work_dir: Path, model_hint_dir: str = "", auto_rsi_sec: int = 45) 
         with lock:
             rep = state.run_rsi_generation()
         return JSONResponse({"ok": True, "generation": rep})
+
+    @app.post("/api/chat/clir")
+    async def api_chat_clir(request: Request):
+        body = await request.json()
+        return JSONResponse(state.run_clir_assisted_llm_query(str(body.get("prompt") or "")))
 
     @app.post("/api/clir/eval")
     async def api_clir_eval(request: Request):

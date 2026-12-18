@@ -298,3 +298,145 @@ def compute_sqnr_db(w_true: np.ndarray, w_hat: np.ndarray) -> float:
     sig = float(np.sum(w_true.astype(np.float64) ** 2))
     err = float(np.sum((w_true.astype(np.float64) - w_hat.astype(np.float64)) ** 2)) + 1e-12
     return round(10.0 * np.log10(sig / err), 2)
+
+
+# === CLOBR_V03_COSET_BITPLANE_RANGE_CODEC ===
+import lzma
+
+MAGIC_V3 = b"CLBWv03\x00"
+
+def quantize_e8_coset_split(x8: np.ndarray, max_int_k: int = 3) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Decompose E8 = D8 U (D8 + 0.5) into 1 coset bit per 8D vector + 8 integer lattice coords k in [-max_int_k, max_int_k]."""
+    y0 = _nearest_d8(x8)
+    k1_raw = _nearest_d8(x8 - 0.5)
+    y1 = k1_raw + 0.5
+    d0 = np.sum((x8 - y0) ** 2, axis=-1)
+    d1 = np.sum((x8 - y1) ** 2, axis=-1)
+    coset = (d1 < d0).astype(np.uint8)  # (N,) in {0, 1}
+    k_int = np.where(coset[:, None] == 1, k1_raw, y0)
+    k_int = np.clip(np.round(k_int), -max_int_k, max_int_k).astype(np.int8)
+    q_doubled = np.clip(2 * k_int.astype(np.int16) + coset[:, None].astype(np.int16), -8, 7).astype(np.int8)
+    return coset, k_int, q_doubled
+
+def _pack_zigzag_bitplanes(coset: np.ndarray, k_int: np.ndarray, n_planes: int = 3) -> bytes:
+    """Bit-plane transpose ZigZag(k_int) + 1-bit coset plane so arithmetic range-coding hits E8 Shannon entropy."""
+    coset_packed = np.packbits(coset.reshape(-1))
+    flat_k = k_int.reshape(-1).astype(np.int16)
+    zz = ((flat_k << 1) ^ (flat_k >> 15)).astype(np.uint8)  # 0->0, -1->1, +1->2, -2->3, +2->4, -3->5, +3->6
+    planes = [coset_packed.tobytes()]
+    for b in range(n_planes):
+        bit_b = ((zz >> b) & 1).astype(np.uint8)
+        planes.append(np.packbits(bit_b).tobytes())
+    return b"".join(planes)
+
+def _unpack_zigzag_bitplanes(buf: bytes, n_blocks8: int, n_planes: int = 3) -> np.ndarray:
+    c_bytes = (n_blocks8 + 7) // 8
+    n_elems = n_blocks8 * 8
+    p_bytes = (n_elems + 7) // 8
+    coset = np.unpackbits(np.frombuffer(buf[:c_bytes], dtype=np.uint8))[:n_blocks8].astype(np.int16)
+    zz = np.zeros(n_elems, dtype=np.uint8)
+    off = c_bytes
+    for b in range(n_planes):
+        bits = np.unpackbits(np.frombuffer(buf[off : off + p_bytes], dtype=np.uint8))[:n_elems]
+        zz |= (bits << b)
+        off += p_bytes
+    zz16 = zz.astype(np.int16)
+    k_int = ((zz16 >> 1) ^ -(zz16 & 1)).reshape(n_blocks8, 8)
+    return np.clip(2 * k_int + coset[:, None], -8, 7).astype(np.int8)
+
+def write_clbw_v3_shard(
+    path: Path, w: np.ndarray, seed_32b: bytes,
+    lattice_gain: float = 0.96, max_int_k: int = 3,
+    spectral_u: Optional[np.ndarray] = None, spectral_vh: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """Write v0.3 Coset-Split Bitplane + LZMA2 Range-Coded 16 KiB NVMe Shard (+ optional Rank-r Spectral Residual Anchor)."""
+    rows, cols = w.shape
+    rank = 0
+    w_core = w.astype(np.float32)
+    spec_bytes = b""
+    if spectral_u is not None and spectral_vh is not None:
+        rank = int(spectral_u.shape[1])
+        w_core = w_core - (spectral_u.astype(np.float32) @ spectral_vh.astype(np.float32))
+        spec_bytes = spectral_u.astype(np.float16).tobytes() + spectral_vh.astype(np.float16).tobytes()
+
+    w_rot, b_out, b_in = dual_rotate_weights_np(w_core, seed_32b)
+    row_std = np.maximum(np.std(w_rot, axis=1, keepdims=True), 1e-7).astype(np.float32)
+    normed = (w_rot / row_std) * float(lattice_gain)
+    n_planes = 3 if max_int_k <= 3 else 4
+    coset, k_int, _qd = quantize_e8_coset_split(normed.reshape(-1, 8), max_int_k=max_int_k)
+    eff_scales = (0.5 * row_std[:, 0] / float(lattice_gain)).astype(np.float16)
+
+    bp_payload = eff_scales.tobytes() + spec_bytes + _pack_zigzag_bitplanes(coset, k_int, n_planes=n_planes)
+    comp = lzma.compress(bp_payload, format=lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME}])
+    merkle = hashlib.blake2b(seed_32b + comp, digest_size=32).digest()
+
+    hdr = struct.pack("<8sIIIIHHfI32s32s", MAGIC_V3, rows, cols, b_out, b_in, rank, n_planes, float(lattice_gain), len(comp), seed_32b, merkle)
+    blob = hdr + comp
+    aligned = blob + (b"\x00" * ((-len(blob)) % PAGE_ALIGN))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(aligned)
+
+    n_params = rows * cols
+    fp16_b = n_params * 2
+    return {
+        "path": str(path),
+        "params": n_params,
+        "rank_anchor": rank,
+        "fp16_bytes": fp16_b,
+        "compressed_bytes": len(blob),
+        "nvme_aligned_bytes": len(aligned),
+        "effective_bits_per_weight": round((len(blob) * 8.0) / n_params, 3),
+        "compression_vs_fp16": round(fp16_b / len(blob), 2),
+        "merkle": merkle.hex(),
+    }
+
+def mmap_load_clbw_v3_page(path: Path) -> Tuple[ClobrLoadedPage, Optional[Tuple[mx.array, mx.array]]]:
+    """Zero-copy mmap decode of v0.3 Coset-Bitplane .clbw shard directly into Metal uint32 E8 buffers + optional Spectral Anchor."""
+    hdr_fmt = "<8sIIIIHHfI32s32s"
+    hdr_sz = struct.calcsize(hdr_fmt)
+    with path.open("rb") as f:
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            if mm[:8] != MAGIC_V3:
+                mm.close()
+                return mmap_load_clbw_v2_page(path), None
+            magic, rows, cols, b_out, b_in, rank, n_planes, _gain, comp_len, seed_32b, exp_merkle = struct.unpack(hdr_fmt, mm[:hdr_sz])
+            comp = mm[hdr_sz : hdr_sz + comp_len]
+            if hashlib.blake2b(seed_32b + comp, digest_size=32).digest() != exp_merkle:
+                raise ValueError(f"ClobrSeal Merkle mismatch on {path}")
+            raw = lzma.decompress(comp, format=lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA2}])
+        finally:
+            if not mm.closed:
+                mm.close()
+
+    off = rows * 2
+    eff_scales_np = np.frombuffer(raw[:off], dtype=np.float16).astype(np.float32)
+    spectral_pair = None
+    if rank > 0:
+        u_bytes = rows * rank * 2
+        vh_bytes = rank * cols * 2
+        u_np = np.frombuffer(raw[off : off + u_bytes], dtype=np.float16).astype(np.float32).reshape(rows, rank)
+        off += u_bytes
+        vh_np = np.frombuffer(raw[off : off + vh_bytes], dtype=np.float16).astype(np.float32).reshape(rank, cols)
+        off += vh_bytes
+        # Forward x @ W^T = x @ E8^T + (x @ vh^T) @ u^T
+        la_mx = mx.array(vh_np.T, dtype=mx.float32)
+        lb_mx = mx.array(u_np.T, dtype=mx.float32)
+        mx.eval(la_mx, lb_mx)
+        spectral_pair = (la_mx, lb_mx)
+
+    n_blocks8 = (rows * cols) // 8
+    q_doubled = _unpack_zigzag_bitplanes(raw[off:], n_blocks8, n_planes=n_planes)
+    nib = (q_doubled.astype(np.uint32) + 8) & 0xF
+    shifts = np.array([0, 4, 8, 12, 16, 20, 24, 28], dtype=np.uint32)
+    q_packed_np = np.bitwise_or.reduce(nib << shifts[None, :], axis=-1).astype(np.uint32).reshape(rows, cols // 8)
+
+    s_in_np = expand_crypto_signs_np(seed_32b, cols, stream_id=11)
+    s_out_np = expand_crypto_signs_np(seed_32b, rows, stream_id=22)
+
+    q_mx = mx.array(q_packed_np, dtype=mx.uint32)
+    sc_mx = mx.array(eff_scales_np, dtype=mx.float32)
+    sin_mx = mx.array(s_in_np, dtype=mx.float32)
+    sout_mx = mx.array(s_out_np, dtype=mx.float32)
+    mx.eval(q_mx, sc_mx, sin_mx, sout_mx)
+    return ClobrLoadedPage(rows, cols, b_out, b_in, q_mx, sc_mx, sin_mx, sout_mx, exp_merkle.hex()), spectral_pair
