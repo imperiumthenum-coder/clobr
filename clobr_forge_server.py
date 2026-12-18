@@ -43,7 +43,7 @@ FORGE_HTML = r"""<!DOCTYPE html>
   <header>
     <div style="display:flex;align-items:center;gap:9px;font-weight:700">
       <span style="width:8px;height:8px;border-radius:99px;background:var(--grn);box-shadow:0 0 9px var(--grn)"></span>
-      <span>CLOBR FORGE v0.4</span>
+      <span>CLOBR FORGE v0.5</span>
       <span style="color:var(--mut);font-weight:500;font-size:11.5px">Open-Source E8 Seed-Lattice NVMe + Metal Kernel + ClobrSeal RSI</span>
     </div>
     <div style="display:flex;gap:8px">

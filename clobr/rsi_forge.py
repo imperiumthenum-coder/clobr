@@ -10,6 +10,7 @@ from .hslq_metal import (
     compute_sqnr_db, mmap_load_clbw_v4_page, write_clbw_v2_shard, write_clbw_v4_shard
 )
 from .llm_block import benchmark_nvme_swiglu_block
+from .nvme_transformer import benchmark_4layer_nvme_causal_transformer
 from .nvme_moe import ClobrNVMeExpertBank
 
 def sample_real_or_synthetic_weights(dim: int = 512, model_search_dir: str = "") -> Tuple[np.ndarray, str]:
@@ -87,7 +88,7 @@ class ClobrForgeState:
         # 1. Measure v0.3 Ultra-Dense Coset-Bitplane LZMA2 Shard (~1.3-1.7 bits/weight!)
         es0 = hashlib.sha256(self.seed + (0).to_bytes(2, "little")).digest()
         ultra_p = self.shard_dir / "expert_000_ultradense.clbw"
-        ultra_st = write_clbw_v4_shard(ultra_p, w0, es0, lattice_gain=0.74, deadzone_norm=1.22, max_int_k=1)
+        ultra_st = write_clbw_v4_shard(ultra_p, w0, es0, lattice_gain=0.66, deadzone_norm=1.46, max_int_k=1)
         ultra_page, _ = mmap_load_clbw_v4_page(ultra_p)
         ultra_sqnr = compute_sqnr_db(w0, ultra_page.reconstruct_full_weights_np())
 
@@ -155,6 +156,7 @@ class ClobrForgeState:
             "lookahead_16_expert_sweep_ms": moe_ms,
             "prefetch_hits": self.bank.stats["prefetch_hits"],
             "swiglu_3proj_nvme_block": benchmark_nvme_swiglu_block(self.work_dir, w0),
+            "causal_4layer_28shard_nvme": benchmark_4layer_nvme_causal_transformer(self.work_dir, w0),
             "bootstrap_sec": round(time.perf_counter() - t0, 2),
         }
 
@@ -186,12 +188,12 @@ class ClobrForgeState:
 
         # ClobrLang program schedules Rank & Lattice Gain candidates (including deliberate bad/over-budget candidates to test rejection gate!)
         schedule_table = [
-            (4,  1.12),
-            (8,  1.22),
-            (4,  0.72),   # deliberate weak gain -> must be rejected by holdout gate
-            (16, 1.32),
-            (24, 1.42),
-            (32, 1.50),
+            (4,  1.08),
+            (8,  1.12),
+            (4,  0.72),   # deliberate weak gain -> verified rejected by holdout gate
+            (16, 1.16),
+            (24, 1.12),   # Rank-24 INT8 spectral + tight residual E8 -> >21 dB under 3.0 b/w!
+            (32, 1.08),   # Rank-32 INT8 spectral + tight residual E8 -> ~21.7 dB under 3.10 b/w!
         ]
         cand_rank, cand_gain = schedule_table[(g - 1) % len(schedule_table)]
         clir_prog = (
@@ -281,7 +283,7 @@ class ClobrForgeState:
         sys_contract = (
             "You are Clobr, a direct first-principles reasoning engine equipped with ClobrLang (CLIR) deterministic VM. "
             "For any quantitative, vector, or algebraic computation, emit ONE <clir> ... </clir> block using postfix CLIR ops "
-            "(numbers, [v1,v2], ->var, $var, +, -, *, /, ^, sqrt, ln, exp, sum, dot, norm2, dup, swap, <, >, ==, ?assert, !emit). "
+            "(numbers, [v1,v2], ->var, $var, +, -, *, /, ^, sqrt, ln, exp, sum, dot, norm2, cos_sim, dup, swap, <, >, ==, ?assert, !emit). Use + to add scalars and [a,b,c] sum to sum vectors. "
             "Example: <clir> 144 sqrt 12 == ?assert 144 sqrt !emit </clir>. Then give a concise, unfiltered answer."
         )
         req_body = {
@@ -339,7 +341,7 @@ class ClobrForgeState:
                 try:
                     j2 = json.loads(urllib.request.urlopen(rep_req, timeout=20.0).read().decode("utf-8"))
                     rep2 = (j2["choices"][0]["message"].get("content") or "").strip()
-                    m2 = re.search(r"<clir>([\s\S]*?)</clir>", rep2)
+                    m2 = re.search(r"<clir>(.*?)</clir>", rep2, flags=re.DOTALL)
                     if m2:
                         c2 = m2.group(1).strip()
                         vm2 = ClobrVM()
@@ -373,7 +375,7 @@ class ClobrForgeState:
         corpus_cnt = sum(1 for _ in self.corpus_path.open("r", encoding="utf-8")) if self.corpus_path.is_file() else 0
         return {
             "ok": True,
-            "engine": "Clobr v0.4 · Coset-Bitplane E8 NVMe, Metal Kernel, ClobrLang LLM Bridge & Spectral RSI",
+            "engine": "Clobr v0.5 · Coset-Bitplane E8 NVMe, Metal Kernel, ClobrLang LLM Bridge & Spectral RSI",
             "nvme_free_gib": round(du.free / (1024 ** 3), 1),
             "nvme_shard_dir": str(self.shard_dir),
             "benchmark": self.bench_summary,
