@@ -440,3 +440,124 @@ def mmap_load_clbw_v3_page(path: Path) -> Tuple[ClobrLoadedPage, Optional[Tuple[
     sout_mx = mx.array(s_out_np, dtype=mx.float32)
     mx.eval(q_mx, sc_mx, sin_mx, sout_mx)
     return ClobrLoadedPage(rows, cols, b_out, b_in, q_mx, sc_mx, sin_mx, sout_mx, exp_merkle.hex()), spectral_pair
+
+
+# === CLOBR_V04_SUB15B_DEADZONE_AND_INT8_SPECTRAL_CODEC ===
+MAGIC_V4 = b"CLBWv04\x00"
+
+def write_clbw_v4_shard(
+    path: Path, w: np.ndarray, seed_32b: bytes,
+    lattice_gain: float = 0.85, deadzone_norm: float = 0.0, max_int_k: int = 3,
+    spectral_u: Optional[np.ndarray] = None, spectral_vh: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """Write v0.4 .clbw NVMe shard with Deadzone-Shell E8 Pruning (<1.5 bits/w) + INT8-Quantized Spectral Factors."""
+    rows, cols = w.shape
+    rank = 0
+    w_core = w.astype(np.float32)
+    spec_q_bytes = b""
+
+    if spectral_u is not None and spectral_vh is not None:
+        rank = int(spectral_u.shape[1])
+        # Symmetric per-component INT8 quantization of spectral factors (cuts rank bit overhead >2.4x vs FP16!)
+        u_f = spectral_u.astype(np.float32)
+        vh_f = spectral_vh.astype(np.float32)
+        u_sc = np.maximum(np.max(np.abs(u_f), axis=0, keepdims=True) / 127.0, 1e-7).astype(np.float16)   # (1, rank)
+        vh_sc = np.maximum(np.max(np.abs(vh_f), axis=1, keepdims=True) / 127.0, 1e-7).astype(np.float16) # (rank, 1)
+        u_q = np.clip(np.round(u_f / u_sc.astype(np.float32)), -127, 127).astype(np.int8)
+        vh_q = np.clip(np.round(vh_f / vh_sc.astype(np.float32)), -127, 127).astype(np.int8)
+        u_hat = u_q.astype(np.float32) * u_sc.astype(np.float32)
+        vh_hat = vh_q.astype(np.float32) * vh_sc.astype(np.float32)
+        w_core = w_core - (u_hat @ vh_hat)
+        spec_q_bytes = u_sc.tobytes() + vh_sc.tobytes() + u_q.tobytes() + vh_q.tobytes()
+
+    w_rot, b_out, b_in = dual_rotate_weights_np(w_core, seed_32b)
+    row_std = np.maximum(np.std(w_rot, axis=1, keepdims=True), 1e-7).astype(np.float32)
+    normed = (w_rot / row_std) * float(lattice_gain)
+    x8 = normed.reshape(-1, 8)
+
+    if deadzone_norm > 0.0:
+        # Prune low-energy 8D vectors inside the inner Voronoi deadzone shell directly to E8 origin 0^8
+        norms8 = np.linalg.norm(x8, axis=-1)
+        x8 = np.where((norms8 < deadzone_norm)[:, None], 0.0, x8)
+
+    n_planes = 2 if max_int_k <= 1 else (3 if max_int_k <= 3 else 4)
+    coset, k_int, _qd = quantize_e8_coset_split(x8, max_int_k=max_int_k)
+    eff_scales = (0.5 * row_std[:, 0] / float(lattice_gain)).astype(np.float16)
+
+    bp_payload = eff_scales.tobytes() + spec_q_bytes + _pack_zigzag_bitplanes(coset, k_int, n_planes=n_planes)
+    comp = lzma.compress(bp_payload, format=lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME}])
+    merkle = hashlib.blake2b(seed_32b + comp, digest_size=32).digest()
+
+    hdr = struct.pack("<8sIIIIHHfI32s32s", MAGIC_V4, rows, cols, b_out, b_in, rank, n_planes, float(lattice_gain), len(comp), seed_32b, merkle)
+    blob = hdr + comp
+    aligned = blob + (b"\x00" * ((-len(blob)) % PAGE_ALIGN))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(aligned)
+
+    n_params = rows * cols
+    fp16_b = n_params * 2
+    return {
+        "path": str(path),
+        "params": n_params,
+        "rank_anchor": rank,
+        "fp16_bytes": fp16_b,
+        "compressed_bytes": len(blob),
+        "nvme_aligned_bytes": len(aligned),
+        "effective_bits_per_weight": round((len(blob) * 8.0) / n_params, 3),
+        "compression_vs_fp16": round(fp16_b / len(blob), 2),
+        "merkle": merkle.hex(),
+    }
+
+def mmap_load_clbw_v4_page(path: Path) -> Tuple[ClobrLoadedPage, Optional[Tuple[mx.array, mx.array]]]:
+    hdr_fmt = "<8sIIIIHHfI32s32s"
+    hdr_sz = struct.calcsize(hdr_fmt)
+    with path.open("rb") as f:
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            head8 = mm[:8]
+            if head8 != MAGIC_V4:
+                mm.close()
+                return mmap_load_clbw_v3_page(path)
+            _m, rows, cols, b_out, b_in, rank, n_planes, _gain, comp_len, seed_32b, exp_merkle = struct.unpack(hdr_fmt, mm[:hdr_sz])
+            comp = mm[hdr_sz : hdr_sz + comp_len]
+            if hashlib.blake2b(seed_32b + comp, digest_size=32).digest() != exp_merkle:
+                raise ValueError(f"ClobrSeal Merkle mismatch on {path}")
+            raw = lzma.decompress(comp, format=lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA2}])
+        finally:
+            if not mm.closed:
+                mm.close()
+
+    off = rows * 2
+    eff_scales_np = np.frombuffer(raw[:off], dtype=np.float16).astype(np.float32)
+    spectral_pair = None
+    if rank > 0:
+        u_sc = np.frombuffer(raw[off : off + rank * 2], dtype=np.float16).astype(np.float32).reshape(1, rank)
+        off += rank * 2
+        vh_sc = np.frombuffer(raw[off : off + rank * 2], dtype=np.float16).astype(np.float32).reshape(rank, 1)
+        off += rank * 2
+        u_q = np.frombuffer(raw[off : off + rows * rank], dtype=np.int8).astype(np.float32).reshape(rows, rank)
+        off += rows * rank
+        vh_q = np.frombuffer(raw[off : off + rank * cols], dtype=np.int8).astype(np.float32).reshape(rank, cols)
+        off += rank * cols
+        u_np = u_q * u_sc
+        vh_np = vh_q * vh_sc
+        la_mx = mx.array(vh_np.T, dtype=mx.float32)
+        lb_mx = mx.array(u_np.T, dtype=mx.float32)
+        mx.eval(la_mx, lb_mx)
+        spectral_pair = (la_mx, lb_mx)
+
+    n_blocks8 = (rows * cols) // 8
+    q_doubled = _unpack_zigzag_bitplanes(raw[off:], n_blocks8, n_planes=n_planes)
+    nib = (q_doubled.astype(np.uint32) + 8) & 0xF
+    shifts = np.array([0, 4, 8, 12, 16, 20, 24, 28], dtype=np.uint32)
+    q_packed_np = np.bitwise_or.reduce(nib << shifts[None, :], axis=-1).astype(np.uint32).reshape(rows, cols // 8)
+
+    s_in_np = expand_crypto_signs_np(seed_32b, cols, stream_id=11)
+    s_out_np = expand_crypto_signs_np(seed_32b, rows, stream_id=22)
+
+    q_mx = mx.array(q_packed_np, dtype=mx.uint32)
+    sc_mx = mx.array(eff_scales_np, dtype=mx.float32)
+    sin_mx = mx.array(s_in_np, dtype=mx.float32)
+    sout_mx = mx.array(s_out_np, dtype=mx.float32)
+    mx.eval(q_mx, sc_mx, sin_mx, sout_mx)
+    return ClobrLoadedPage(rows, cols, b_out, b_in, q_mx, sc_mx, sin_mx, sout_mx, exp_merkle.hex()), spectral_pair

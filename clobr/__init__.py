@@ -1,2 +1,2 @@
-"""Clobr v0.3 — Coset-Split Bitplane E8 NVMe Engine, Custom Metal Kernel, ClobrLang Live LLM Bridge & Spectral RSI."""
-__version__ = "0.3.0"
+"""Clobr v0.4 — Sub-1.5b Deadzone E8 Codec, INT8-Spectral CDSP RSI, Algebraic ClobrLang VM & NVMe SwiGLU Block."""
+__version__ = "0.4.0"

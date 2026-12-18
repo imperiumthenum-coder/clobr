@@ -7,8 +7,9 @@ import numpy as np
 import mlx.core as mx
 from .clir import ClobrVM
 from .hslq_metal import (
-    compute_sqnr_db, mmap_load_clbw_v3_page, write_clbw_v2_shard, write_clbw_v3_shard
+    compute_sqnr_db, mmap_load_clbw_v4_page, write_clbw_v2_shard, write_clbw_v4_shard
 )
+from .llm_block import benchmark_nvme_swiglu_block
 from .nvme_moe import ClobrNVMeExpertBank
 
 def sample_real_or_synthetic_weights(dim: int = 512, model_search_dir: str = "") -> Tuple[np.ndarray, str]:
@@ -86,14 +87,14 @@ class ClobrForgeState:
         # 1. Measure v0.3 Ultra-Dense Coset-Bitplane LZMA2 Shard (~1.3-1.7 bits/weight!)
         es0 = hashlib.sha256(self.seed + (0).to_bytes(2, "little")).digest()
         ultra_p = self.shard_dir / "expert_000_ultradense.clbw"
-        ultra_st = write_clbw_v3_shard(ultra_p, w0, es0, lattice_gain=0.88, max_int_k=3)
-        ultra_page, _ = mmap_load_clbw_v3_page(ultra_p)
+        ultra_st = write_clbw_v4_shard(ultra_p, w0, es0, lattice_gain=0.74, deadzone_norm=1.22, max_int_k=1)
+        ultra_page, _ = mmap_load_clbw_v4_page(ultra_p)
         ultra_sqnr = compute_sqnr_db(w0, ultra_page.reconstruct_full_weights_np())
 
         # 2. Populate 16-expert NVMe bank (v3 format for Expert 0 + v2 fast-stream experts 1..15)
         self.expert0_v3_path = self.shard_dir / "expert_000_v3.clbw"
-        base_st = write_clbw_v3_shard(self.expert0_v3_path, w0, es0, lattice_gain=1.08, max_int_k=3)
-        self.expert0_page, self.active_anchor = mmap_load_clbw_v3_page(self.expert0_v3_path)
+        base_st = write_clbw_v4_shard(self.expert0_v3_path, w0, es0, lattice_gain=1.02, max_int_k=3)
+        self.expert0_page, self.active_anchor = mmap_load_clbw_v4_page(self.expert0_v3_path)
 
         rng = np.random.default_rng(77)
         for eid in range(self.num_experts):
@@ -153,6 +154,7 @@ class ClobrForgeState:
             "two_layer_nvme_vjp_grad_norm": round(grad_norm, 6),
             "lookahead_16_expert_sweep_ms": moe_ms,
             "prefetch_hits": self.bank.stats["prefetch_hits"],
+            "swiglu_3proj_nvme_block": benchmark_nvme_swiglu_block(self.work_dir, w0),
             "bootstrap_sec": round(time.perf_counter() - t0, 2),
         }
 
@@ -206,8 +208,8 @@ class ClobrForgeState:
 
         es0 = hashlib.sha256(self.seed + (0).to_bytes(2, "little")).digest()
         cand_path = self.shard_dir / f"cand_g{g}.clbw"
-        cand_st = write_clbw_v3_shard(cand_path, self.teacher_w0, es0, lattice_gain=cand_gain, max_int_k=3, spectral_u=spec_u, spectral_vh=spec_vh)
-        cand_page, cand_anchor = mmap_load_clbw_v3_page(cand_path)
+        cand_st = write_clbw_v4_shard(cand_path, self.teacher_w0, es0, lattice_gain=cand_gain, max_int_k=3, spectral_u=spec_u, spectral_vh=spec_vh)
+        cand_page, cand_anchor = mmap_load_clbw_v4_page(cand_path)
 
         # Step 2: 12 Metal GPU fine-tuning steps on the Spectral Anchor against calibration activations
         if cand_anchor is not None:
@@ -319,7 +321,37 @@ class ClobrForgeState:
                 with self.corpus_path.open("a", encoding="utf-8") as cf:
                     cf.write(json.dumps({"ts": time.time(), "prompt": prompt, "clir": clir_code, "vm_result": val, "reply": raw_reply, "seal": seal}) + "\n")
             except Exception as vm_err:
-                vm_info = {"executed": True, "verified": False, "clir": clir_code, "error": str(vm_err)}
+                # 1-Turn Compiler Self-Repair Feedback Loop to :8080 Local Brain
+                rep_req = urllib.request.Request(
+                    f"{self.local_llm_url}/v1/chat/completions",
+                    data=json.dumps({
+                        "model": "local-llm",
+                        "messages": [
+                            {"role": "system", "content": sys_contract},
+                            {"role": "user", "content": prompt},
+                            {"role": "assistant", "content": raw_reply},
+                            {"role": "user", "content": f"ClobrVM compiler error: {vm_err}. Rewrite ONLY a corrected space-separated postfix <clir> ... </clir> block ending with !emit."},
+                        ],
+                        "max_tokens": 180, "temperature": 0.0, "chat_template_kwargs": {"enable_thinking": False},
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"}, method="POST",
+                )
+                try:
+                    j2 = json.loads(urllib.request.urlopen(rep_req, timeout=20.0).read().decode("utf-8"))
+                    rep2 = (j2["choices"][0]["message"].get("content") or "").strip()
+                    m2 = re.search(r"<clir>([\s\S]*?)</clir>", rep2)
+                    if m2:
+                        c2 = m2.group(1).strip()
+                        vm2 = ClobrVM()
+                        val2, meta2 = vm2.eval(c2)
+                        seal2 = hashlib.blake2b(f"{prompt}|{c2}|{val2}".encode("utf-8"), digest_size=16).hexdigest()
+                        vm_info = {"executed": True, "verified": True, "self_repaired": True, "clir": c2, "value": val2, "tokens": meta2["tokens"], "fuel": meta2["fuel"], "seal": seal2}
+                        with self.corpus_path.open("a", encoding="utf-8") as cf:
+                            cf.write(json.dumps({"ts": time.time(), "prompt": prompt, "clir": c2, "vm_result": val2, "self_repaired": True, "seal": seal2}) + "\n")
+                    else:
+                        vm_info = {"executed": True, "verified": False, "clir": clir_code, "error": str(vm_err)}
+                except Exception:
+                    vm_info = {"executed": True, "verified": False, "clir": clir_code, "error": str(vm_err)}
 
         corpus_lines = sum(1 for _ in self.corpus_path.open("r", encoding="utf-8")) if self.corpus_path.is_file() else 0
         return {
@@ -341,7 +373,7 @@ class ClobrForgeState:
         corpus_cnt = sum(1 for _ in self.corpus_path.open("r", encoding="utf-8")) if self.corpus_path.is_file() else 0
         return {
             "ok": True,
-            "engine": "Clobr v0.3 · Coset-Bitplane E8 NVMe, Metal Kernel, ClobrLang LLM Bridge & Spectral RSI",
+            "engine": "Clobr v0.4 · Coset-Bitplane E8 NVMe, Metal Kernel, ClobrLang LLM Bridge & Spectral RSI",
             "nvme_free_gib": round(du.free / (1024 ** 3), 1),
             "nvme_shard_dir": str(self.shard_dir),
             "benchmark": self.bench_summary,
