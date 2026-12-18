@@ -1,2 +1,2 @@
-"""Clobr v0.5 — Sub-1.35b Deadzone E8 Codec, 28-Shard 4-Layer NVMe Transformer & Closed-Loop ClobrSeal RSI."""
-__version__ = "0.5.0"
+"""Clobr v0.6 — Sub-1.44b E8 NVMe Engine, Async Lookahead Layer Prefetcher & Closed-Loop ClobrSeal SFT Self-Trainer."""
+__version__ = "0.6.0"

@@ -43,7 +43,7 @@ FORGE_HTML = r"""<!DOCTYPE html>
   <header>
     <div style="display:flex;align-items:center;gap:9px;font-weight:700">
       <span style="width:8px;height:8px;border-radius:99px;background:var(--grn);box-shadow:0 0 9px var(--grn)"></span>
-      <span>CLOBR FORGE v0.5</span>
+      <span>CLOBR FORGE v0.6</span>
       <span style="color:var(--mut);font-weight:500;font-size:11.5px">Open-Source E8 Seed-Lattice NVMe + Metal Kernel + ClobrSeal RSI</span>
     </div>
     <div style="display:flex;gap:8px">
@@ -147,6 +147,11 @@ def build_app(work_dir: Path, model_hint_dir: str = "", auto_rsi_sec: int = 45) 
     @app.get("/api/status")
     async def api_status():
         return JSONResponse(state.status_snapshot())
+
+    @app.post("/api/rsi/sft-fold")
+    async def api_sft_fold():
+        with lock:
+            return JSONResponse({"ok": True, "sft": state.run_sft_fold()})
 
     @app.post("/api/rsi/step")
     async def api_rsi_step():

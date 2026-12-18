@@ -11,6 +11,7 @@ from .hslq_metal import (
 )
 from .llm_block import benchmark_nvme_swiglu_block
 from .nvme_transformer import benchmark_4layer_nvme_causal_transformer
+from .sft_trainer import run_clir_sft_self_training_cycle
 from .nvme_moe import ClobrNVMeExpertBank
 
 def sample_real_or_synthetic_weights(dim: int = 512, model_search_dir: str = "") -> Tuple[np.ndarray, str]:
@@ -308,11 +309,11 @@ class ClobrForgeState:
         except Exception as exc:
             return {"ok": False, "error": f"Local LLM (:8080) unreachable: {exc}"}
 
-        m = re.search(r"<clir>([\s\S]*?)</clir>", raw_reply)
+        m = re.search(r"<clir>(.*?)</clir>|```(?:clir)?\s*(.*?)```", raw_reply, flags=re.DOTALL)
         vm_info: Dict[str, Any] = {"executed": False}
         final_answer = raw_reply
         if m:
-            clir_code = m.group(1).strip()
+            clir_code = (m.group(1) or m.group(2) or '').strip()
             vm = ClobrVM()
             try:
                 val, meta = vm.eval(clir_code)
@@ -375,7 +376,7 @@ class ClobrForgeState:
         corpus_cnt = sum(1 for _ in self.corpus_path.open("r", encoding="utf-8")) if self.corpus_path.is_file() else 0
         return {
             "ok": True,
-            "engine": "Clobr v0.5 · Coset-Bitplane E8 NVMe, Metal Kernel, ClobrLang LLM Bridge & Spectral RSI",
+            "engine": "Clobr v0.6 · Coset-Bitplane E8 NVMe, Metal Kernel, ClobrLang LLM Bridge & Spectral RSI",
             "nvme_free_gib": round(du.free / (1024 ** 3), 1),
             "nvme_shard_dir": str(self.shard_dir),
             "benchmark": self.bench_summary,
@@ -386,3 +387,6 @@ class ClobrForgeState:
             "head_merkle_seal": self.last_seal,
             "rsi_history": rows,
         }
+
+    def run_sft_fold(self) -> Dict[str, Any]:
+        return run_clir_sft_self_training_cycle(self.work_dir, self.corpus_path, self.teacher_w0)

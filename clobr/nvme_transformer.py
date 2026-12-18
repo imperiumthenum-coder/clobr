@@ -11,22 +11,41 @@ from .hslq_metal import compute_sqnr_db, mmap_load_clbw_v4_page, write_clbw_v4_s
 
 PROJ_NAMES = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
 
+from concurrent.futures import Future, ThreadPoolExecutor
+
 class ClobrNVMeLayerLRU:
     def __init__(self, model_dir: Path, max_resident_layers: int = 2) -> None:
         self.model_dir = Path(model_dir)
         self.max_resident = max_resident_layers
         self._layers: "OrderedDict[int, Dict[str, Tuple[Any, Any]]]" = OrderedDict()
+        self._inflight: Dict[int, Future] = {}
+        self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="clobr-layer-dma")
         self.nvme_page_ins = 0
         self.lru_evictions = 0
+        self.prefetch_hits = 0
+
+    def _load_layer_projections(self, layer_idx: int) -> Dict[str, Tuple[Any, Any]]:
+        ldir = self.model_dir / f"layer_{layer_idx:02d}"
+        with ThreadPoolExecutor(max_workers=7) as p7:
+            futs = {pn: p7.submit(mmap_load_clbw_v4_page, ldir / f"{pn}.clbw") for pn in PROJ_NAMES}
+            return {pn: f.result() for pn, f in futs.items()}
+
+    def prefetch_layer(self, layer_idx: int) -> None:
+        if layer_idx not in self._layers and layer_idx not in self._inflight:
+            ldir = self.model_dir / f"layer_{layer_idx:02d}"
+            if ldir.is_dir():
+                self._inflight[layer_idx] = self._pool.submit(self._load_layer_projections, layer_idx)
 
     def get_layer(self, layer_idx: int) -> Dict[str, Tuple[Any, Any]]:
         if layer_idx in self._layers:
             self._layers.move_to_end(layer_idx)
             return self._layers[layer_idx]
-        projs: Dict[str, Tuple[Any, Any]] = {}
-        ldir = self.model_dir / f"layer_{layer_idx:02d}"
-        for pn in PROJ_NAMES:
-            projs[pn] = mmap_load_clbw_v4_page(ldir / f"{pn}.clbw")
+        fut = self._inflight.pop(layer_idx, None)
+        if fut is not None:
+            projs = fut.result()
+            self.prefetch_hits += 1
+        else:
+            projs = self._load_layer_projections(layer_idx)
         self.nvme_page_ins += 1
         self._layers[layer_idx] = projs
         self._layers.move_to_end(layer_idx)
@@ -85,7 +104,10 @@ def benchmark_4layer_nvme_causal_transformer(work_dir: Path, seed_w: np.ndarray)
     def forward_clbw(h: mx.array) -> mx.array:
         B, T, D = h.shape
         mask = nn.MultiHeadAttention.create_additive_causal_mask(T).astype(h.dtype)
+        pager.prefetch_layer(0)
         for l_idx in range(n_layers):
+            if l_idx + 1 < n_layers:
+                pager.prefetch_layer(l_idx + 1)
             lp = pager.get_layer(l_idx)
             hn = _rms_norm(h)
             q = rope(_apply_clbw(lp["q_proj"], hn).reshape(B, T, n_heads, head_dim).transpose(0, 2, 1, 3))
@@ -139,6 +161,7 @@ def benchmark_4layer_nvme_causal_transformer(work_dir: Path, seed_w: np.ndarray)
         "active_weight_ram_mb": active_ram_mb,
         "nvme_layer_page_ins": pager.nvme_page_ins,
         "lru_evictions": pager.lru_evictions,
+        "lookahead_prefetch_hits": pager.prefetch_hits,
         "streamed_forward_ms": stream_ms,
         "end_to_end_4layer_sqnr_db": sqnr_4l,
         "end_to_end_4layer_cosine_sim": round(cos_4l, 5),
