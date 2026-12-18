@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+runtime/
+*.clbw
+*.sqlite3*
+.DS_Store
